@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, mock, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,6 +10,9 @@ import { Store } from '../src/store.ts';
 import { PersistenceError } from '../src/connection-policy.ts';
 const monday = new Date(2026, 9, 12);
 const at = (h: number, m = 0) => new Date(2026, 9, 12, h, m).getTime();
+// Historical fixtures must not age out of the store's real 30-day retention window.
+mock.method(Date, 'now', () => at(12));
+after(() => mock.restoreAll());
 const personal: Recipient = { jid: '380501234567@s.whatsapp.net', name: 'Marina', kind: 'personal' };
 const group: Recipient = { jid: '1203630123456789@g.us', name: '3 рота', kind: 'group' };
 test('a persistence failure after sending is propagated and keeps the durable sending claim', async () => {
@@ -106,7 +109,7 @@ test('claim is on disk before network send; ambiguous failure is never retried',
 });
 test('real process death after send leaves durable claim, restart does not send again',async()=> {
   const f=fixture();try {
-    const code=`import {Store} from ${JSON.stringify(new URL('../src/store.ts',import.meta.url).href)};import {Scheduler} from ${JSON.stringify(new URL('../src/scheduler.ts',import.meta.url).href)};const s=new Store(process.argv[1]);await new Scheduler(s,async()=>{process.exit(91)},()=>true).tick(Number(process.argv[2]));`;
+    const code=`import {Store} from ${JSON.stringify(new URL('../src/store.ts',import.meta.url).href)};import {Scheduler} from ${JSON.stringify(new URL('../src/scheduler.ts',import.meta.url).href)};Date.now=()=>Number(process.argv[2]);const s=new Store(process.argv[1]);await new Scheduler(s,async()=>{process.exit(91)},()=>true).tick(Number(process.argv[2]));`;
     assert.throws(()=>execFileSync(process.execPath,['--input-type=module','-e',code,f.path,String(at(8))]),(e:any)=>e.status===91);
     const reopened=new Store(f.path);let sends=0;await new Scheduler(reopened,async()=>{sends++;},()=>true).tick(at(8,1));
     assert.equal(sends,0);assert.equal(reopened.data.history[0].result,'uncertain');assert.equal(reopened.data.schedules[0].status,'error');
