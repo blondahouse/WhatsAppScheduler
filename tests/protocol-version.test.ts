@@ -1,0 +1,35 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ProtocolVersionRecovery } from '../src/protocol-version.ts';
+const good = (revision: number) => async () => ({ version: [2, 3000, revision], isLatest: true });
+const unavailable = async () => ({ version: [2, 3000, 1], isLatest: false });
+test('normal connections keep bundled version; 405 uses distinct versions with bounded retries', async () => {
+  const p = new ProtocolVersionRecovery([2, 3000, 1]);
+  assert.equal(await p.resolve(good(2), good(3)), true);
+  assert.equal(p.source, 'bundled');
+  assert.equal(p.reject(), true);
+  assert.equal(await p.resolve(good(2), good(3)), true);
+  assert.deepEqual(p.version, [2, 3000, 2]);
+  assert.equal(p.source, 'whatsapp-web');
+  assert.equal(p.reject(), true);
+  assert.equal(await p.resolve(good(2), good(3)), true);
+  assert.equal(p.source, 'baileys-repository');
+  assert.equal(p.reject(), false);
+  assert.equal(await p.resolve(good(4), good(5)), false);
+  p.retryManually();
+  assert.equal(await p.resolve(good(4), good(5)), true);
+  p.reset();
+  assert.equal(p.attempts, 0);
+  assert.equal(p.pending, false);
+  assert.equal(p.version[2], 4);
+});
+test('failed, stale, malformed lookups do not reconnect with rejected version', async () => {
+  const p = new ProtocolVersionRecovery([2, 3000, 1]);
+  p.reject();
+  assert.equal(await p.resolve(unavailable, good(1)), false);
+  assert.equal(p.pending, true);
+  assert.deepEqual(p.lookups.map(x => x.result), ['unavailable', 'rejected']);
+  p.retryManually();
+  assert.equal(await p.resolve(async () => { throw new Error('private'); }, async () => ({version: [2, 3000, -1], isLatest: true})), false);
+  assert.doesNotMatch(JSON.stringify(p.snapshot()), /private/);
+});

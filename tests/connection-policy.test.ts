@@ -8,6 +8,7 @@ import { atomicWrite } from '../src/store.ts';
 
 test('only explicit logged-out code revokes local credentials', () => {
   for (const code of [500, 408, 428, 503, null]) assert.equal(disconnectAction(code, 'Stream Errored (ack)'), 'retry');
+  assert.equal(disconnectAction(405, 'Connection Failure'), 'refresh-version');
   assert.equal(disconnectAction(401, 'Connection Failure'), 'logout');
   assert.equal(disconnectAction(515, 'Stream Errored (restart required)'), 'restart');
 });

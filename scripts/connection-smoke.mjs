@@ -8,11 +8,12 @@ import { join } from 'node:path';
 let encryptionFailure = false;
 globalThis.__connectionMocks = {
   encrypt: async text => { if (encryptionFailure) throw new Error('encryption failed'); return Buffer.from(text); },
+  versions: [],
   socket: () => ({ ev: Object.assign(new EventEmitter(), { isBuffering: () => false }), end() {}, groupFetchAllParticipating: async () => ({}) })
 };
 const mocks = {
   electron: `export const safeStorage = { isAsyncEncryptionAvailable: async()=>true, encryptStringAsync: text=>globalThis.__connectionMocks.encrypt(text), decryptStringAsync: async bytes=>({result:bytes.toString()}) };`,
-  '@whiskeysockets/baileys': `export default function(){return globalThis.__connectionMocks.socket()}; export const BufferJSON={}, initAuthCreds=()=>({registered:true}), proto={}, Browsers={ubuntu:()=>[]};`,
+  '@whiskeysockets/baileys': `export default function(config){globalThis.__connectionMocks.versions.push(config.version);return globalThis.__connectionMocks.socket()}; export const BufferJSON={}, initAuthCreds=()=>({registered:true}), proto={}, Browsers={ubuntu:()=>[]}, DEFAULT_CONNECTION_CONFIG={version:[2,3000,1]}, fetchLatestWaWebVersion=async()=>({version:[2,3000,2],isLatest:true}), fetchLatestBaileysVersion=async()=>({version:[2,3000,3],isLatest:true});`,
   pino: `export default function(){return {}}`,
   qrcode: `export default {toDataURL:async()=> 'qr-image'}`
 };
@@ -44,6 +45,21 @@ try {
   assert.equal(wa.auth.creds.registered, true);
   await wa.reconnect();
   assert.equal(wa.auth.creds.registered, true);
+  await close(wa, 405, 'Connection Failure');
+  assert.equal(wa.diagnostics().disconnects.at(-1).action, 'refresh-version');
+  assert.equal(readFileSync(join(directory, 'auth.enc'), 'utf8'), original);
+  clearTimeout(wa.timer); wa.timer = undefined; await wa.connect();
+  assert.deepEqual(globalThis.__connectionMocks.versions.at(-1), [2,3000,2]);
+  assert.equal(wa.diagnostics().protocol.source, 'whatsapp-web');
+  await close(wa, 405, 'Connection Failure');
+  clearTimeout(wa.timer); wa.timer = undefined; await wa.connect();
+  assert.deepEqual(globalThis.__connectionMocks.versions.at(-1), [2,3000,3]);
+  await close(wa, 405, 'Connection Failure');
+  assert.equal(wa.timer, undefined); assert.match(wa.error, /405/);
+  assert.equal(readFileSync(join(directory, 'auth.enc'), 'utf8'), original);
+  assert.equal(store.data.recipients.length, 1);
+  await wa.reconnect();
+  assert.ok(wa.socket);
   await close(wa, 515, 'Stream Errored (restart required)');
   assert.equal(wa.error, ''); assert.ok(wa.timer); assert.equal(store.data.recipients.length, 1);
   await wa.reconnect();

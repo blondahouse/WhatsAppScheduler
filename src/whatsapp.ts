@@ -1,4 +1,4 @@
-import makeWASocket, { BufferJSON, initAuthCreds, proto, Browsers, type AuthenticationState, type WASocket } from '@whiskeysockets/baileys';
+import makeWASocket, { BufferJSON, initAuthCreds, proto, Browsers, DEFAULT_CONNECTION_CONFIG, fetchLatestWaWebVersion, fetchLatestBaileysVersion, type AuthenticationState, type WASocket } from '@whiskeysockets/baileys';
 import { safeStorage } from 'electron';
 import pino from 'pino';
 import QRCode from 'qrcode';
@@ -10,6 +10,8 @@ import { RecipientSync, chatJid } from './recipients.ts';
 import { forceContactSnapshot, recipientCounts, refreshSummary } from './contact-refresh.ts';
 import { recoverStalledEvents, SyncHealth } from './sync-health.ts';
 import { disconnectAction, failureMessage, PersistenceError } from './connection-policy.ts';
+
+import { ProtocolVersionRecovery } from './protocol-version.ts';
 
 export class WhatsApp {
   store: Store; directory: string; changed: () => void;
@@ -24,7 +26,8 @@ export class WhatsApp {
   writes: Promise<void> = Promise.resolve();
   connecting?: Promise<void>;
   closing?: Promise<void>;
-  disconnects: { at: string; code: number | null; reason: string; action: string; registered: boolean }[] = [];
+  protocol = new ProtocolVersionRecovery(DEFAULT_CONNECTION_CONFIG.version);
+  disconnects: { at: string; code: number | null; reason: string; action: string; registered: boolean; protocol: ReturnType<ProtocolVersionRecovery['snapshot']> }[] = [];
   constructor(store: Store, directory: string, changed: () => void, report: (error: unknown) => void = () => {}) { this.store = store; this.directory = directory; this.changed = changed; this.report = report; this.recipients = new RecipientSync(store.data.recipientMetadata); store.change(d => this.recipients.contacts(d.recipients, [])); }
   get connected(): boolean { return this.status === 'WhatsApp connected'; }
   async saveAuth(): Promise<void> {
@@ -82,7 +85,13 @@ export class WhatsApp {
       };
       await this.saveAuth();
       if (this.stopping || generation !== this.generation) return;
-      const socket = makeWASocket({ auth: this.state, logger: pino({ level: 'warn' }, { write: line => {
+      if (this.protocol.pending) {
+        this.syncNote = 'Checking for a compatible WhatsApp Web version…'; this.changed();
+        const resolved = await this.protocol.resolve(() => fetchLatestWaWebVersion({ timeout: 8000 }), () => fetchLatestBaileysVersion({ timeout: 8000 }));
+        if (this.stopping || generation !== this.generation) return;
+        if (!resolved) { this.versionRecoveryStopped(); this.changed(); return; }
+      }
+      const socket = makeWASocket({ version: this.protocol.version, auth: this.state, logger: pino({ level: 'warn' }, { write: line => {
         try { const entry = JSON.parse(line); this.health.warning(entry.msg); } catch { /* Never keep raw protocol logs. */ }
       } }), browser: Browsers.ubuntu('Chrome'), syncFullHistory: true, markOnlineOnConnect: false, connectTimeoutMs: 30000, defaultQueryTimeoutMs: 30000 });
       this.socket = socket;
@@ -98,7 +107,7 @@ export class WhatsApp {
         void (async () => {
           if (update.qr) { const qr = await QRCode.toDataURL(update.qr, { width: 240, margin: 2, color: { dark: '#111111', light: '#ffffff' } }); if (!active()) return; this.qr = qr; this.status = 'Scan QR to sign in'; }
           if (update.connection === 'open') {
-            this.qr = ''; this.status = 'WhatsApp connected'; this.retries = 0; this.openedAt = Date.now(); this.error = '';
+            this.qr = ''; this.status = 'WhatsApp connected'; this.retries = 0; this.protocol.reset(); this.openedAt = Date.now(); this.error = '';
             clearInterval(this.syncTimer);
             this.syncTimer = setInterval(() => {
               if (!active() || !this.connected) return;
@@ -177,7 +186,7 @@ export class WhatsApp {
     const reason = message === 'QR refs attempts ended' ? 'qr-expired'
       : message.startsWith('Stream Errored (ack)') ? 'stream-ack'
       : message.startsWith('Stream Errored') ? 'stream-error' : 'connection';
-    const entry = { at: new Date().toISOString(), code, reason, action, registered: !!this.auth?.creds.registered };
+    const entry = { at: new Date().toISOString(), code, reason, action, registered: !!this.auth?.creds.registered, protocol: this.protocol.snapshot() };
     this.disconnects = [...this.disconnects.slice(-19), entry];
     this.health.lastDisconnectCode = code;
     this.report(new Error(`WhatsApp disconnect ${JSON.stringify(entry)}`));
@@ -188,7 +197,12 @@ export class WhatsApp {
     // Finish durable key writes before a replacement socket reads the session.
     await this.writes;
     if (this.stopping) return;
-    if (action === 'logout') {
+    if (action === 'refresh-version') {
+      if (this.protocol.reject()) {
+        this.syncNote = 'WhatsApp rejected this client version. Checking for a compatible version; saved session is preserved.';
+        this.scheduleReconnect(1000);
+      } else this.versionRecoveryStopped();
+    } else if (action === 'logout') {
       rmSync(join(this.directory, 'auth.enc'), { force: true });
       this.auth = undefined; this.state = undefined; this.writes = Promise.resolve();
       this.store.change(d => { d.recipients = []; d.recipientMetadata = {}; }); this.recipients.clear();
@@ -205,6 +219,11 @@ export class WhatsApp {
       this.syncNote = 'WhatsApp requested a connection restart. Reconnecting with the saved session…';
       this.error = ''; this.scheduleReconnect(1000);
     } else this.scheduleReconnect(Math.min(60000, 2000 * 2 ** Math.min(this.retries++, 5)));
+  }
+  private versionRecoveryStopped(): void {
+    this.status = 'Disconnected';
+    this.error = 'WhatsApp rejected the connection (405). Automatic version recovery stopped. Your session is preserved.';
+    this.syncNote = 'Click Reconnect to check for a new version, or copy diagnostics for support.';
   }
   fatalAuth(error: unknown = new PersistenceError('protected session', undefined)): void {
     this.report(error); this.halt(failureMessage(error));
@@ -253,6 +272,7 @@ export class WhatsApp {
     if (this.stopping) throw new Error('Unable to connect. Restart the app to open the protected session.');
     clearTimeout(this.timer); clearInterval(this.syncTimer); ++this.generation;
     this.socket?.end(undefined); this.socket = undefined; this.qr = '';
+    this.protocol.retryManually();
     await this.connect();
   }
   async refresh(resync = true): Promise<void> {
@@ -305,7 +325,7 @@ export class WhatsApp {
     } finally { this.refreshing = false; this.changed(); }
   }
   diagnostics() {
-    return { ...this.health.snapshot(this.socket?.ev.isBuffering() || false, this.store.data.recipients.filter(r => r.kind === 'personal').length, this.store.data.recipients.filter(r => r.kind === 'group').length), names: recipientCounts(this.store.data.recipients), refreshing: this.refreshing, disconnects: this.disconnects, sessionRegistered: !!this.auth?.creds.registered, reconnectScheduled: !!this.timer && !this.stopping }; 
+    return { ...this.health.snapshot(this.socket?.ev.isBuffering() || false, this.store.data.recipients.filter(r => r.kind === 'personal').length, this.store.data.recipients.filter(r => r.kind === 'group').length), names: recipientCounts(this.store.data.recipients), baileysVersion: '6.7.24', protocol: this.protocol.snapshot(), refreshing: this.refreshing, disconnects: this.disconnects, sessionRegistered: !!this.auth?.creds.registered, reconnectScheduled: !!this.timer && !this.stopping }; 
   }
   async send(r: Recipient, text: string, messageId: string): Promise<void> {
     if (!this.connected || !this.socket) throw new Error('No connection to WhatsApp.');

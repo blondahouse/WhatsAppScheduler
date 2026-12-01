@@ -1,8 +1,9 @@
-export type DisconnectAction = 'retry' | 'restart' | 'logout' | 'manual' | 'qr-expired';
+export type DisconnectAction = 'retry' | 'restart' | 'logout' | 'manual' | 'qr-expired' | 'refresh-version';
 
 // Baileys also uses 500 as the fallback for an unrecognised stream error.
 // It does not prove that the encrypted local credentials are invalid.
 export function disconnectAction(code: number | null, message: string): DisconnectAction {
+  if (code === 405) return 'refresh-version';
   if (code === 401) return 'logout';
   if (code === 515) return 'restart';
   if (code === 408 && message === 'QR refs attempts ended') return 'qr-expired';
